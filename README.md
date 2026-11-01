@@ -156,11 +156,22 @@ Output files saved:
 
 ### 3. Build Graph from Extracted PDF Corpus
 
-To process all text files extracted from financial/research reports:
+The text extraction step uses Windows OCR on rendered pages, so text inside
+figures may enter the graph as OCR text. Extract embedded raster images as
+separate files as well, then build the graph:
 
 ```powershell
+.\scripts\extract_all_pdfs.ps1
+python extract_pdf_images.py
 python build_all_pdfs.py --text-dir data/raw/all_pdfs_text --output-dir data
 ```
+
+Extracted images are saved under `data/raw/all_pdfs_images/`. Their PDF page,
+placement, and image paths are recorded in
+`data/processed_graph/pdf_images_manifest.json`; the graph state attaches these
+assets to their source documents, and retrieved evidence includes the matching
+image references. The graph builder still reasons over text and OCR output; it
+does not interpret image pixels or vector-only chart elements.
 
 ### 4. Query Traversal via CLI
 

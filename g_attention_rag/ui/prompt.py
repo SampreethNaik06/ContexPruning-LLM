@@ -35,10 +35,16 @@ def build_payload(query: str, history: list[dict], retrieval: dict) -> dict:
         sources.append({
             "source_name": source.get("source_name"),
             "chunk_id": source.get("chunk_id"),
+            "page": source.get("page"),
             "text": excerpt,
             "truncated": len(excerpt) < len(text),
         })
         remaining -= len(excerpt)
+
+    # Financial page evidence keeps table headings and values together. Add it
+    # before path claims so generic claim passages cannot consume the prompt.
+    for source in retrieval.get("evidence_chunks", []):
+        add_source(source)
 
     for claim in retrieval.get("claims", [])[:30]:
         claims.append({
@@ -48,7 +54,7 @@ def build_payload(query: str, history: list[dict], retrieval: dict) -> dict:
         })
         for source in claim.get("evidence", []):
             add_source(source)
-    for source in [*retrieval.get("evidence_chunks", []), *retrieval.get("sources", [])]:
+    for source in retrieval.get("sources", []):
         add_source(source)
 
     contents = [

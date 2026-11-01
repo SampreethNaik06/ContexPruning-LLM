@@ -6,11 +6,13 @@ from threading import Lock
 
 try:
     from main import _graph_entity_mentions
+    from src.financial_context import filter_period_entity_anchors
     from src.graph_constants import SCHEMA_VERSION
     from src.graph_traversal import retrieve_with_traversal_details
     from src.query_parser import StandaloneQueryParser
 except ModuleNotFoundError:
     from g_attention_rag.main import _graph_entity_mentions
+    from g_attention_rag.src.financial_context import filter_period_entity_anchors
     from g_attention_rag.src.graph_constants import SCHEMA_VERSION
     from g_attention_rag.src.graph_traversal import retrieve_with_traversal_details
     from g_attention_rag.src.query_parser import StandaloneQueryParser
@@ -52,7 +54,10 @@ class Retriever:
                 previous_anchors = self.parser.parse_query(previous)["anchors"]
                 anchors["entity_anchors"] = previous_anchors["entity_anchors"]
                 mentions = _graph_entity_mentions(self.state, previous)
-            entities = list(dict.fromkeys([*anchors["entity_anchors"], *mentions]))
+            entities = list(dict.fromkeys([
+                *filter_period_entity_anchors(anchors["entity_anchors"]),
+                *mentions,
+            ]))
             entity_words = {
                 word.rstrip("s") for mention in mentions
                 for word in re.findall(r"[\w'-]+", mention.casefold())
@@ -63,4 +68,5 @@ class Retriever:
             ]
             return retrieve_with_traversal_details(
                 self.state, entity_anchors=entities, relation_anchors=relations,
+                query_text=query,
             )

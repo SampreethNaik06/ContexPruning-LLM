@@ -91,6 +91,8 @@ class KnowledgeGraphBuilder:
                     existing[field].update(attributes[field])
                 for field in ("mentions",):
                     existing[field].extend(attributes[field])
+                if attributes.get("is_document_topic"):
+                    existing["is_document_topic"] = True
                 if not existing.get("ent_type") and attributes.get("ent_type"):
                     existing["ent_type"] = attributes["ent_type"]
                     existing["node_type"] = "entity"

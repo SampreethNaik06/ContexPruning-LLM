@@ -86,6 +86,21 @@ class GraphBuilderIntegrationTest(unittest.TestCase):
         self.assertEqual(len(state["documents"]), 2)
         self.assertGreaterEqual(graph.number_of_edges("microsoft", "nuance"), 3)
         self.assertEqual(state["traversal_graph"].number_of_edges(), len(graph) - 1)
+        for bridge in state["context_bridges"]:
+            if bridge["relation"] != "next_topic":
+                continue
+            source_documents = {
+                mention["document_id"]
+                for mention in graph.nodes[bridge["source"]]["mentions"]
+            }
+            target_documents = {
+                mention["document_id"]
+                for mention in graph.nodes[bridge["target"]]["mentions"]
+            }
+            self.assertTrue(
+                source_documents & target_documents,
+                "next_topic bridges should follow paragraph order within one source",
+            )
         for claim_id, claim in state["claims"].items():
             document = state["documents"][claim["document_id"]]["text"]
             start, end = claim["sentence_span"]

@@ -184,6 +184,7 @@ def build_graph(
                 "document_id": document_id, "chunk_id": chunk_id,
                 "sentence_id": sentence_id, "supporting_text": sentence_text,
                 "sentence_span": [sentence_start, sentence_end],
+                "paragraph_index": paragraph_index,
             }
             add_entity_node(
                 graph, subject_key, subject_display, triple["subject"].get("ent_type"),

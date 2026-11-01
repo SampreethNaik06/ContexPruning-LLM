@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pickle
 from pathlib import Path
 
@@ -24,6 +25,11 @@ def main() -> int:
     )
     parser.add_argument("--model", default="en_core_web_sm")
     parser.add_argument("--max-chunk-chars", type=int, default=1200)
+    parser.add_argument(
+        "--image-manifest", type=Path,
+        default=SCRIPT_DIR / "data/processed_graph/pdf_images_manifest.json",
+        help="Optional manifest from extract_pdf_images.py",
+    )
     args = parser.parse_args()
 
     text_files = sorted(args.text_dir.glob("*.txt"))
@@ -48,6 +54,17 @@ def main() -> int:
     state = builder.state
     if state is None:
         raise RuntimeError("The graph builder returned no graph state")
+
+    if args.image_manifest.exists():
+        image_manifest = json.loads(args.image_manifest.read_text(encoding="utf-8"))
+        images_by_file = {
+            item["file"]: item.get("images", [])
+            for item in image_manifest
+        }
+        for document in state["documents"].values():
+            document["image_assets"] = images_by_file.get(
+                document["source_name"], []
+            )
 
     graph_path = args.output_dir / "knowledge_graph.pkl"
     with graph_path.open("wb") as handle:

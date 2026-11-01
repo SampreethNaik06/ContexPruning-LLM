@@ -136,18 +136,34 @@ def ensure_connected(
         union(source, target)
         bridges.append({"source": source, "target": target, "key": edge_id, **data})
 
-    nodes_by_paragraph: dict[int, list[str]] = defaultdict(list)
+    # Paragraph numbers restart at zero in every source. Keep the document ID
+    # in the key so corpus builds do not treat unrelated paragraph 0s (or 1s)
+    # as a shared local neighborhood.
+    nodes_by_paragraph: dict[tuple[str, int], list[str]] = defaultdict(list)
     for node, data in graph.nodes(data=True):
-        for paragraph_index in data.get("paragraph_indices", set()):
-            nodes_by_paragraph[paragraph_index].append(node)
+        occurrences = {
+            (mention.get("document_id"), mention.get("paragraph_index"))
+            for mention in data.get("mentions", [])
+            if mention.get("document_id") is not None
+            and mention.get("paragraph_index") is not None
+        }
+        if not occurrences:
+            # Support older in-memory graph shapes with paragraph indices only.
+            document_id = data.get("document_id", graph.graph.get("document_id", ""))
+            occurrences = {
+                (document_id, paragraph_index)
+                for paragraph_index in data.get("paragraph_indices", set())
+            }
+        for occurrence in occurrences:
+            nodes_by_paragraph[occurrence].append(node)
     paragraph_ids = sorted(nodes_by_paragraph)
-    local_anchors: dict[int, str] = {}
-    for paragraph_index in paragraph_ids:
-        candidates = nodes_by_paragraph[paragraph_index]
+    local_anchors: dict[tuple[str, int], str] = {}
+    for paragraph_key in paragraph_ids:
+        candidates = nodes_by_paragraph[paragraph_key]
         non_topic = [node for node in candidates if node != topic_key]
-        pool = non_topic if paragraph_index > 0 and non_topic else candidates
+        pool = non_topic if paragraph_key[1] > 0 and non_topic else candidates
         if pool:
-            local_anchors[paragraph_index] = max(
+            local_anchors[paragraph_key] = max(
                 pool,
                 key=lambda node: (
                     _node_claim_count(graph.nodes[node]),
@@ -155,18 +171,31 @@ def ensure_connected(
                     graph.nodes[node].get("ent_type") is not None,
                 ),
             )
-        elif paragraph_index in paragraph_anchors:
-            local_anchors[paragraph_index] = paragraph_anchors[paragraph_index]
+        elif paragraph_key[1] in paragraph_anchors:
+            local_anchors[paragraph_key] = paragraph_anchors[paragraph_key[1]]
 
-    # Form a document-order spine. This distributes traversal across local
-    # paragraph topics rather than attaching every section to the root topic.
-    previous_anchor = topic_key
-    for paragraph_index in paragraph_ids:
-        anchor = local_anchors.get(paragraph_index)
-        if anchor not in graph or anchor == previous_anchor:
+    # Form one document-order spine per source. Paragraph numbers and order are
+    # local to their source, so do not create arbitrary "next topic" edges
+    # between separate documents in a corpus.
+    anchors_by_document: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for (document_id, paragraph_index), anchor in local_anchors.items():
+        anchors_by_document[document_id].append((paragraph_index, anchor))
+    topics_by_document: dict[str, str] = {}
+    for node, data in graph.nodes(data=True):
+        if not data.get("is_document_topic"):
             continue
-        add_bridge(previous_anchor, anchor, "next_topic")
-        previous_anchor = anchor
+        for mention in data.get("mentions", []):
+            document_id = mention.get("document_id")
+            if document_id is not None:
+                topics_by_document.setdefault(document_id, node)
+    for document_id, anchors in anchors_by_document.items():
+        previous_anchor = topics_by_document.get(document_id)
+        for _, anchor in sorted(anchors):
+            if anchor not in graph or anchor == previous_anchor:
+                continue
+            if previous_anchor is not None:
+                add_bridge(previous_anchor, anchor, "next_topic")
+            previous_anchor = anchor
 
     # The paragraph spine usually joins the graph. Any remaining components get
     # one explicit navigation bridge to the topic's component.
@@ -183,13 +212,24 @@ def ensure_connected(
                 -min(graph.nodes[node].get("paragraph_indices", {9999})),
             ),
         )
-        paragraph_index = min(graph.nodes[representative].get("paragraph_indices", {0}))
+        occurrences = [
+            (mention.get("document_id"), mention.get("paragraph_index"))
+            for mention in graph.nodes[representative].get("mentions", [])
+            if mention.get("document_id") is not None
+            and mention.get("paragraph_index") is not None
+        ]
+        representative_occurrence = min(occurrences) if occurrences else ("", 0)
         connected_anchors = [
-            (abs(anchor_paragraph - paragraph_index), anchor_paragraph, anchor)
+            (
+                anchor_paragraph[0] != representative_occurrence[0],
+                abs(anchor_paragraph[1] - representative_occurrence[1]),
+                anchor_paragraph,
+                anchor,
+            )
             for anchor_paragraph, anchor in local_anchors.items()
             if find(anchor) == find(topic_key)
         ]
-        local_anchor = min(connected_anchors)[2] if connected_anchors else topic_key
+        local_anchor = min(connected_anchors)[3] if connected_anchors else topic_key
         add_bridge(local_anchor, representative, "contextualizes")
     return bridges
 

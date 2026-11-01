@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import networkx as nx
 
 from .path_traversal import PathRAGTraverser
+from .financial_context import (
+    COMPANIES, financial_document_scope, filter_period_entity_anchors,
+    page_mentions_report_period, report_period_from_source,
+)
 from .traversal_types import (
     claim_dedup_key,
     match_nodes,
@@ -22,12 +27,139 @@ _QUERY_FILLER = {
     "was", "were", "what", "when", "where", "which", "who", "why", "with",
 }
 
+_FINANCIAL_QUERY_FILLER = _QUERY_FILLER | {
+    "company", "consolidated", "standalone", "financial", "result", "results",
+    "quarter", "quarters", "ended", "ending", "year", "years", "fy", "fiscal",
+    "million", "mn", "crore", "crores", "billion", "rs", "inr", "rupees",
+    "what", "was", "were", "how", "much", "many", "for", "of", "in", "the",
+    "quarterly", "annual", "consolidate", "consolidation", "financials",
+} | {
+    word
+    for details in COMPANIES.values()
+    for alias in details["aliases"]
+    for word in normalize_token(alias).split()
+}
+
+
+def _financial_page_evidence(
+    state: dict[str, Any],
+    document_ids: set[str],
+    scope_context: dict[str, Any],
+    query_text: str,
+    relation_anchors: list[str] | None,
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """Rank whole OCR pages so financial table labels and values stay together."""
+    metric_terms = {
+        term
+        for phrase in [*(relation_anchors or []), query_text]
+        for term in token_set(normalize_token(phrase))
+        if term not in _FINANCIAL_QUERY_FILLER
+        and not term.isdigit()
+        and not re.fullmatch(r"20\d{2}", term)
+    }
+    if not metric_terms:
+        return []
+
+    page_pattern = re.compile(r"(?=\[Page\s+(\d+)\])", re.IGNORECASE)
+    number_pattern = re.compile(r"(?<!\w)(?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:\.\d+)?(?!\w)")
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    documents = state.get("documents", {})
+    primary_document_ids = scope_context.get("primary_document_ids", set())
+    period = scope_context.get("period")
+    for document_id in document_ids:
+        document = documents.get(document_id, {})
+        source_name = document.get("source_name")
+        text = document.get("text", "")
+        if not source_name or not text:
+            continue
+
+        page_matches = list(page_pattern.finditer(text))
+        if not page_matches:
+            page_units = [(None, text)]
+        else:
+            page_units = []
+            for index, match in enumerate(page_matches):
+                end = page_matches[index + 1].start() if index + 1 < len(page_matches) else len(text)
+                page_units.append((int(match.group(1)), text[match.start():end].strip()))
+
+        for page_number, page_text in page_units:
+            is_primary = document_id in primary_document_ids
+            if not is_primary and not page_mentions_report_period(page_text, period):
+                continue
+            words = token_set(page_text)
+            matched_metrics = {
+                term for term in metric_terms
+                if term in words
+                or any(word.startswith(term) and len(term) >= 4 for word in words)
+            }
+            if not matched_metrics:
+                continue
+            numeric_count = len(number_pattern.findall(page_text))
+            formatted_amount_count = len(re.findall(
+                r"(?<!\w)\d{1,3},\d{3}\.\d{2}(?!\w)", page_text,
+            ))
+            table_cues = sum(
+                cue in page_text.casefold()
+                for cue in (
+                    "revenue from operations", "total income", "particulars",
+                    "statement of", "year ended", "quarter ended",
+                )
+            )
+            score = (
+                8.0 * len(matched_metrics)
+                + min(numeric_count, 40) * 0.15
+                + table_cues * 1.5
+                + (4.0 if is_primary else 0.0)
+                + min(formatted_amount_count, 40) * 0.02
+            )
+            if not is_primary:
+                source_period = report_period_from_source(source_name)
+                if source_period and period:
+                    distance = (
+                        (source_period[0] - period[0]) * 4
+                        + source_period[1] - period[1]
+                    )
+                    score += max(0, 4 - distance) * 0.2
+            if "independent auditor" in page_text.casefold() and not matched_metrics:
+                score -= 8.0
+            candidates.append((score, {
+                "document_id": document_id,
+                "source_name": source_name,
+                "page": page_number,
+                "chunk_id": None,
+                "chunk_index": None,
+                "score": round(score, 3),
+                "matched_entities": [],
+                "matched_relations": sorted(matched_metrics),
+                "image_assets": document.get("image_assets", []),
+                "text": page_text,
+            }))
+
+    candidates.sort(
+        key=lambda item: (item[0], -int(item[1].get("page") or 0)),
+        reverse=True,
+    )
+    if primary_document_ids:
+        primary = [item for item in candidates if item[1]["document_id"] in primary_document_ids]
+        comparative = [
+            item for item in candidates
+            if item[1]["document_id"] not in primary_document_ids
+        ]
+        if primary and comparative and top_k > 1:
+            return [
+                *(record for _, record in primary[:top_k - 1]),
+                comparative[0][1],
+            ]
+    return [record for _, record in candidates[:top_k]]
+
 
 def retrieve_evidence_chunks(
     state: dict[str, Any],
     entity_anchors: list[str],
     relation_anchors: list[str] | None = None,
     top_k: int = 5,
+    query_text: str | None = None,
 ) -> list[dict[str, Any]]:
     """Find original chunks that contain both query entities and relation terms.
 
@@ -37,6 +169,14 @@ def retrieve_evidence_chunks(
     """
     chunks = state.get("chunks", {})
     documents = state.get("documents", {})
+    if query_text:
+        scoped_document_ids, context = financial_document_scope(state, query_text)
+        if context["company_key"] or context["period"]:
+            return _financial_page_evidence(
+                state, scoped_document_ids, context, query_text,
+                relation_anchors, top_k,
+            )
+
     entity_terms = [
         (anchor, token_set(normalize_token(anchor)) - _QUERY_FILLER)
         for anchor in entity_anchors
@@ -97,6 +237,7 @@ def retrieve_evidence_chunks(
             "score": score,
             "matched_entities": matched_entities,
             "matched_relations": sorted(matched_relations),
+            "image_assets": doc.get("image_assets", []),
             "text": text,
         }))
 
@@ -309,6 +450,7 @@ def attach_source_evidence(
                 or occurrence_claim.get("supporting_text"),
                 "negated": occurrence_claim.get("negated", claim.get("negated", False)),
                 "source_text": source_text,
+                "image_assets": document.get("image_assets", []),
             }
             evidence.append(source)
 
@@ -321,6 +463,7 @@ def attach_source_evidence(
                     "chunk_index": chunk.get("index"),
                     "start_char": chunk.get("start_char"),
                     "end_char": chunk.get("end_char"),
+                    "image_assets": document.get("image_assets", []),
                     "text": source_text,
                 })
 
@@ -337,6 +480,7 @@ def retrieve_with_traversal_details(
     max_hops: int = 3,
     top_k: int = 15,
     cutoff: float = 0.65,
+    query_text: str | None = None,
 ) -> dict[str, Any]:
     """Retrieve deduplicated claims along with full PathRAG traversal diagnostics.
 
@@ -354,8 +498,18 @@ def retrieve_with_traversal_details(
         graph = state_or_graph
         claims_store = {}
 
+    financial_scope_ids: set[str] | None = None
+    financial_context: dict[str, Any] = {}
+    if isinstance(state_or_graph, dict) and query_text:
+        scoped_ids, financial_context = financial_document_scope(
+            state_or_graph, query_text,
+        )
+        if financial_context["company_key"] or financial_context["period"]:
+            financial_scope_ids = scoped_ids
+            entity_anchors = filter_period_entity_anchors(entity_anchors)
+
     matches = match_nodes(graph, entity_anchors, cutoff=cutoff)
-    if not matches and relation_anchors:
+    if not matches and relation_anchors and financial_scope_ids is None:
         matches = match_nodes(graph, relation_anchors, cutoff=cutoff)
     matched_node_ids = [m["node_id"] for m in matches]
 
@@ -427,8 +581,27 @@ def retrieve_with_traversal_details(
 
 
     claims, sources = attach_source_evidence(claims, state_or_graph)
+    if financial_scope_ids is not None:
+        filtered_claims = []
+        for claim in claims:
+            evidence = [
+                item for item in claim.get("evidence", [])
+                if item.get("document_id") in financial_scope_ids
+            ]
+            if evidence:
+                claim["evidence"] = evidence
+                filtered_claims.append(claim)
+        claims = filtered_claims
+        sources = [
+            source for source in sources
+            if source.get("document_id") in financial_scope_ids
+        ]
+
     evidence_chunks = (
-        retrieve_evidence_chunks(state_or_graph, entity_anchors, relation_anchors)
+        retrieve_evidence_chunks(
+            state_or_graph, entity_anchors, relation_anchors,
+            query_text=query_text,
+        )
         if isinstance(state_or_graph, dict)
         else []
     )
@@ -448,5 +621,7 @@ def retrieve_with_traversal_details(
             "alpha": alpha,
             "theta": theta,
             "max_hops": max_hops,
+            "financial_company": financial_context.get("company_key"),
+            "financial_period": financial_context.get("period"),
         },
     }

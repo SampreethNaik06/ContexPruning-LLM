@@ -11,11 +11,17 @@ from pathlib import Path
 if __package__:
     from .src.graph_builder import build_graph, export_json
     from .src.graph_constants import SCHEMA_VERSION
+    from .src.financial_context import (
+        COMPANIES, company_key_from_query, filter_period_entity_anchors,
+    )
     from .src.graph_traversal import retrieve_with_traversal_details
     from .src.query_parser import StandaloneQueryParser
 else:
     from src.graph_builder import build_graph, export_json
     from src.graph_constants import SCHEMA_VERSION
+    from src.financial_context import (
+        COMPANIES, company_key_from_query, filter_period_entity_anchors,
+    )
     from src.graph_traversal import retrieve_with_traversal_details
     from src.query_parser import StandaloneQueryParser
 
@@ -24,9 +30,18 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 
 
 def _graph_entity_mentions(state: dict, query: str) -> list[str]:
-    """Recover lowercase multiword entity mentions that spaCy NER can miss."""
+    """Recover known financial company names without turning periods into entities."""
+    company_key = company_key_from_query(query)
+    if company_key:
+        return [COMPANIES[company_key]["display"]]
+
     query_words = re.findall(r"[\w'-]+", query.casefold())
     matches: set[str] = set()
+    non_entity_terms = {
+        "quarter", "quarters", "ended", "year", "fy", "financial", "revenue",
+        "dividend", "growth", "consolidated", "standalone", "crore", "million",
+        "billion", "rs", "inr",
+    }
     graph = state.get("graph")
     if graph is None:
         return []
@@ -35,6 +50,8 @@ def _graph_entity_mentions(state: dict, query: str) -> list[str]:
         names = [attributes.get("canonical_name", ""), *attributes.get("aliases", [])]
         for name in names:
             words = re.findall(r"[\w'-]+", str(name).casefold())
+            if len(words) < 2 or non_entity_terms.intersection(words):
+                continue
             for size in range(len(words), 1, -1):
                 found = False
                 for start in range(len(words) - size + 1):
@@ -151,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         parse_result = parser_engine.parse_query(query_text)
         anchors = parse_result["anchors"]
         graph_entities = _graph_entity_mentions(state, query_text)
-        entity_anchors = list(anchors["entity_anchors"])
+        entity_anchors = filter_period_entity_anchors(anchors["entity_anchors"])
         for mention in graph_entities:
             if mention.casefold() not in {item.casefold() for item in entity_anchors}:
                 entity_anchors.append(mention)
@@ -173,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             state,
             entity_anchors=entity_anchors,
             relation_anchors=relation_anchors,
+            query_text=query_text,
         )
         claims_out = output / "processed_graph/retrieved_claims.json"
         claims_out.parent.mkdir(parents=True, exist_ok=True)

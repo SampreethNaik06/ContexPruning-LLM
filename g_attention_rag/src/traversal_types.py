@@ -39,7 +39,6 @@ def match_nodes(
         wanted = normalize_token(anchor)
         if not wanted:
             continue
-        wanted_tokens = token_set(wanted)
         best_node, best_score = None, 0.0
 
         for node_id, data in graph.nodes(data=True):
@@ -51,20 +50,31 @@ def match_nodes(
             for candidate in normalized_candidates:
                 if not candidate:
                     continue
-                # Exact or substring containment boost
+                candidate_tokens = candidate.split()
+                suffixes = {
+                    "limited", "ltd", "india", "inc", "corp", "corporation",
+                    "company", "co", "plc",
+                }
+                candidate_core = list(candidate_tokens)
+                while candidate_core and candidate_core[-1] in suffixes:
+                    candidate_core.pop()
+                wanted_ordered = wanted.split()
+
                 if wanted == candidate:
                     sim = 1.0
-                elif len(wanted) >= 3 and len(candidate) >= 3 and (
-                    re.search(r"\b" + re.escape(wanted) + r"\b", candidate)
-                    or re.search(r"\b" + re.escape(candidate) + r"\b", wanted)
+                elif wanted_ordered == candidate_core:
+                    sim = 0.98
+                elif (
+                    len(wanted_ordered) == 1
+                    and len(candidate_core) > 1
+                    and wanted_ordered[0] == candidate_core[-1]
                 ):
-                    sim = 0.90 + 0.05 * (min(len(wanted), len(candidate)) / max(len(wanted), len(candidate)))
+                    # A surname or entity head can identify a longer name.
+                    # A leading brand word should not match a different
+                    # product, e.g. "Nykaa" -> "Nykaa Fashion".
+                    sim = 0.90
                 else:
-                    cand_tokens = token_set(candidate)
-                    if wanted_tokens and cand_tokens and wanted_tokens.issubset(cand_tokens):
-                        sim = 0.88
-                    else:
-                        sim = difflib.SequenceMatcher(None, wanted, candidate).ratio()
+                    sim = difflib.SequenceMatcher(None, wanted, candidate).ratio()
                 if sim > score:
                     score = sim
 
